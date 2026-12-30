@@ -46,6 +46,7 @@ That takes hours per complex case. Most of the time goes to data entry and to cl
 | 3. Classify | Weighted rule engine with hard stops, plus Claude review (can escalate, can't downgrade) | `Low` / `Medium` / `High`, reasoning, SDD/CDD/EDD |
 | 4. Report | JSON + PDF generator | One decision, full evidence, SHA-256 integrity hashes |
 | 5. Persist | SQLite, append-only hash-chained audit log | Tamper-evident record of every step |
+| 6. Decide (human) | Analyst decision log for escalated cases | Who decided what and why, with overrides flagged, in the same audit chain |
 | Orchestrate | n8n webhook workflow with error branches | API response, review-queue escalation |
 
 **Results on the bundled scenarios** (verified end to end through a live n8n instance):
@@ -89,6 +90,8 @@ flowchart LR
     D -- yes --> Q[Review queue<br/>P1 / P2 / P3]
     D -- no --> OK[Respond: decision]
     Q --> OK
+    Q -. analyst decides later .-> A[6 · analyst_review<br/>decision + reason + override flag]
+    A -.-> DB
     E & S & R & P -. every step .-> DB[(SQLite<br/>case tables +<br/>hash-chained audit_log)]
     E & S & R & P -- failure --> ERR[Format error → audit → HTTP 4xx/5xx]
 ```
@@ -103,10 +106,12 @@ flowchart LR
 | Classify | extraction + screening | risk assessment (`risk_assessments`) | `STATUS_CLASSIFIED` |
 | Escalate | case_id, priority, reason | `review_queue` row | `ESCALATED_FOR_REVIEW` |
 | Report | case bundle | JSON + PDF (`compliance_reports`) | `STATUS_COMPLETED` |
+| Analyst decision | case_id, analyst_id, decision, reason | `analyst_decisions` row, review closed, report regenerated | `ANALYST_DECISION` / `ANALYST_DECISION_AMENDED`, then `REPORT_REGENERATED` |
 | Any failure | exception | case status `FAILED` | `STATUS_FAILED` / `WORKFLOW_ERROR` |
 
 ### Design principles
 
+- **A human has the last word, on the record.** On an escalated case the analyst's decision, reason and any override of the system are written to the same hash-chained audit trail as the automated steps.
 - **The AI proposes and the rules set the floor.** Claude's risk level can raise a decision but never lower a rule-based one. Any AI escalation goes to a human.
 - **Fail closed.** If extraction fails, the case is marked FAILED and never auto-approved. If Claude is unavailable during classification, the system falls back to rules only and flags the case for review.
 - **Explainability.** Every score adjustment, risk factor and hard stop is recorded in plain language.
@@ -124,6 +129,7 @@ kyc-aml-automation/
 ├── aml_sanctions_checker.py         Stage 2: sanctions screening
 ├── risk_classifier.py               Stage 3: risk scoring
 ├── compliance_report_generator.py   Stage 4: JSON + PDF report
+├── analyst_review.py                Stage 6: analyst decision log for escalated cases
 ├── database_handler.py              SQLite persistence + audit chain
 ├── claude_client.py                 Shared Claude API wrapper (structured output, retries)
 ├── config.py                        All thresholds, weights, lists, paths, env overrides
@@ -132,7 +138,7 @@ kyc-aml-automation/
 ├── test_cases.json                  6 document scenarios + 10 screening scenarios
 ├── sample_kyc_documents/            5 KYC form PDFs + 1 scanned ID PNG
 ├── scripts/generate_sample_data.py  Builds sample docs from test_cases.json
-├── tests/                           pytest suite (conftest.py, test_pipeline.py)
+├── tests/                           pytest suite (conftest.py, test_pipeline.py, test_analyst_review.py)
 ├── docs/sample_reports/             Example PDF reports, one per decision type
 ├── requirements.txt · .env.example · .gitignore
 ├── reports/                         Generated reports (git-ignored)
@@ -187,15 +193,27 @@ kyc-aml-automation/
 **What it does:** produces the artefact an analyst, MLRO or examiner reads.
 
 - **Input:** case bundle from `DatabaseHandler.get_case_bundle()` and the audit-chain status.
-- **Output:** `reports/<case_id>.json` (system of record) and `reports/<case_id>.pdf`, with a decision banner, customer, extraction, screening table, risk factors, actions, audit trail and integrity hashes.
+- **Output:** `reports/<case_id>.json` (system of record) and `reports/<case_id>.pdf`, with a decision banner, customer, extraction, screening table, risk factors, actions, analyst review, audit trail and integrity hashes.
 - **Key functions:** `decide()` (maps results to `BLOCK` / `REFER` / `APPROVE_CDD` / `AUTO_APPROVE`), `build_report()` (computes `report_sha256` over the report body), `render_pdf()` (reportlab), `generate_report()`.
 - **In the workflow:** `POST /api/v1/report` (node "4. Generate Compliance Report").
+
+### `analyst_review.py`: Stage 6, analyst decision
+
+**What it does:** records the analyst's decision on a case the pipeline escalated, and flags it when it overrides the system.
+
+- **Decisions:** `APPROVE` and `REJECT` are final and close the review. `REQUEST_INFO` keeps it open, and `ESCALATE_TO_MLRO` keeps it open at priority P1.
+- **Required:** `analyst_id` and a `reason` (at least 10 characters). Optional `final_risk_level` if the analyst disagrees with the system's level.
+- **Override detection:** approving a case the system blocked, rejecting a case the system would approve, or changing the risk level (`RISK_DOWNGRADE` / `RISK_UPGRADE`). Each override is stored with what the system said and what the analyst decided.
+- **Guards:** a case that was never escalated is refused (`NOT_ESCALATED`). A case with a final decision is refused (`ALREADY_DECIDED`) unless the new decision is an amendment that names the latest decision (`amends_decision_id`). The original decision stays in the record, and the amendment's audit entry carries the original entry's hash.
+- **Storage:** the `analyst_decisions` row and its audit entry are written in one transaction, so a decision can't exist without its audit record. The table is append-only, like `audit_log`.
+- **CLI:** `python analyst_review.py KYC-... --analyst A102 --decision APPROVE --reason "..." [--risk-level Medium] [--amends 1]`
+- **API:** `POST /api/v1/decision`.
 
 ### `database_handler.py`: persistence and audit
 
 **What it does:** the data-access layer for all stage outputs plus the tamper-evident audit log.
 
-- **Key methods:** `create_case`, `save_extraction`, `save_screening`, `save_risk_assessment`, `save_report`, `enqueue_review`, `log_audit`, `get_audit_trail`, `verify_audit_chain`, `get_case_bundle`, `list_cases`, `open_reviews`.
+- **Key methods:** `create_case`, `save_extraction`, `save_screening`, `save_risk_assessment`, `save_report`, `enqueue_review`, `record_analyst_decision`, `get_analyst_decisions`, `log_audit`, `get_audit_trail`, `verify_audit_chain`, `get_case_bundle`, `list_cases`, `open_reviews`.
 - **CLI:** `python database_handler.py list | verify | reviews | case --case-id KYC-...`
 
 ### `claude_client.py`: Claude wrapper
@@ -233,9 +251,11 @@ Start it with `python api_server.py` (port `KYC_API_PORT`, default 8000). If `KY
 | POST | `/api/v1/report` | `{case_id}` | `decision`, summary, `pdf_url`, full `report` |
 | POST | `/api/v1/escalate` | `{case_id, priority: P1\|P2\|P3, reason}` | `review_id` |
 | POST | `/api/v1/audit` | `{case_id?, action, details?}` | `entry_hash` |
+| POST | `/api/v1/decision` | `{case_id, analyst_id, decision, reason, final_risk_level?, amends_decision_id?}` | `decision_id`, `is_override`, `overrides`, `audit_entry_hash`, `pdf_url` |
 | POST | `/api/v1/process` | multipart `document` | full pipeline in one call |
 | POST | `/api/v1/screen/name` | `{name, nationality?, date_of_birth?}` | ad-hoc screening |
-| GET | `/api/v1/cases`, `/api/v1/cases/<id>` | | case list / full bundle with audit trail |
+| GET | `/api/v1/cases`, `/api/v1/cases/<id>` | | case list / full bundle with audit trail and analyst decisions |
+| GET | `/api/v1/cases/<id>/decisions` | | analyst decisions on the case |
 | GET | `/api/v1/reports/<id>.pdf` | | PDF |
 | GET | `/api/v1/reviews` | | open review queue |
 | GET | `/api/v1/audit/verify` | | `{valid, entries, broken_at}` |
@@ -246,11 +266,18 @@ Start it with `python api_server.py` (port `KYC_API_PORT`, default 8000). If `KY
 {"success": false, "case_id": "KYC-...", "error": {"code": "EXTRACTION_FAILED", "message": "..."}}
 ```
 
-Codes and statuses: `NO_FILE` 400, `MISSING_CASE_ID` 400, `UNAUTHORIZED` 401, `CASE_NOT_FOUND` 404, `NOT_READY` 409 (stage called out of order), `FILE_TOO_LARGE` 413, `UNSUPPORTED_TYPE` 415, `EXTRACTION_FAILED` 422, `INTERNAL_ERROR` 500.
+Codes and statuses: `NO_FILE` 400, `MISSING_CASE_ID` 400, `UNAUTHORIZED` 401, `CASE_NOT_FOUND` 404, `NOT_READY` 409 (stage called out of order), `NOT_ESCALATED` / `ALREADY_DECIDED` / `BAD_AMENDMENT` 409 (analyst decision), `REASON_REQUIRED` / `BAD_DECISION` / `BAD_RISK_LEVEL` / `MISSING_ANALYST_ID` 400, `FILE_TOO_LARGE` 413, `UNSUPPORTED_TYPE` 415, `EXTRACTION_FAILED` 422, `INTERNAL_ERROR` 500.
 
 ```bash
 curl -F "document=@sample_kyc_documents/02_flagged_sanctions_match.pdf" localhost:8000/api/v1/process
+
+# Analyst records the final call on the escalated case
+curl -H "Content-Type: application/json" localhost:8000/api/v1/decision -d '{
+  "case_id": "KYC-...", "analyst_id": "A102", "decision": "REJECT",
+  "reason": "Passport DOB and photo match the listing"}'
 ```
+
+The decision endpoint isn't part of the n8n upload workflow, because it happens later, when an analyst works the review queue. A case-management screen, an n8n Form trigger or any HTTP client can call it.
 
 ## 8. n8n workflow
 
@@ -331,7 +358,8 @@ Error paths verified: no file → 400 `INVALID_UPLOAD`; `.txt` → 400; scanned 
 | `screening_results` | Every screening run (status, top score, lists, full JSON) |
 | `risk_assessments` | Every risk decision (level, score, method, full JSON) |
 | `compliance_reports` | Report paths + report SHA-256 |
-| `review_queue` | Cases awaiting an analyst (priority, reason, status, assignee) |
+| `review_queue` | Cases awaiting an analyst (priority, reason, status `OPEN` / `DECIDED`, assignee) |
+| `analyst_decisions` | **Append-only** analyst decisions: analyst, decision, reason, system decision and risk level at the time, analyst's risk level, overrides, amendment link, audit entry hash |
 | `audit_log` | **Append-only, hash-chained** event log |
 
 **How the audit log is made tamper-evident:**
@@ -341,6 +369,7 @@ Error paths verified: no file → 400 `INVALID_UPLOAD`; `.txt` → 400; scanned 
 3. `verify_audit_chain()` recomputes the chain. If someone with raw DB access drops the triggers and edits a row, the check reports the exact entry where the chain breaks (covered by `test_audit_chain_detects_tampering`).
 4. Writes use `BEGIN IMMEDIATE`, so concurrent API requests can't fork the chain.
 5. Each stage's audit entry includes the SHA-256 of that stage's output, and the report carries the document hash and its own hash.
+6. Analyst decisions are audit events too (actor `analyst:<id>`), written in the same transaction as the `analyst_decisions` row. A correction is a new `ANALYST_DECISION_AMENDED` event that carries the hash of the entry it corrects, so the history of a decision can't be rewritten.
 
 ## 10. Risk model
 
@@ -381,7 +410,7 @@ Due diligence: Low → SDD (KYC refresh in 3 years), Medium → CDD (2 years), H
 pytest -v
 ```
 
-38 tests in offline mode, deterministic, with an isolated temp DB:
+59 tests in offline mode, deterministic, with an isolated temp DB:
 
 - **Screening (14):** all 10 `screening_cases` from `test_cases.json`, plus normalisation, order independence, false-positive adjustments and input validation.
 - **Parsing (4):** field normalisation, Saudi ID and expiry validation, unsupported/empty files, images refused offline.
@@ -390,6 +419,7 @@ pytest -v
 - **Audit (2):** append-only triggers, tamper detection.
 - **Report (2):** hash recomputation, ID masking, PDF validity, decision matrix.
 - **API (4):** stage-by-stage flow, one-shot, error contract, API-key enforcement.
+- **Analyst decisions (21, `test_analyst_review.py`):** refused on non-escalated cases, reason and inputs required, override detection (approving a blocked case, risk downgrade/upgrade), one final decision per case, linked amendments, review queue updates, append-only decisions, tamper detection, report section, and the `/api/v1/decision` endpoint.
 
 Claude calls are mocked in the AI-governance tests. To run against the live API: `export ANTHROPIC_API_KEY=...; KYC_AI_MODE=auto python main.py --all` (this includes the PNG).
 
@@ -428,7 +458,7 @@ Claude calls are mocked in the AI-governance tests. To run against the live API:
 
 ### Audit trail requirements
 
-The audit trail answers *who did what, when, using which data and which version of the rules*: actor, timestamp, action, details, output hashes, list version, model name and method (`rules` vs `rules+claude`). It is immutable and its integrity can be checked by an examiner (`GET /api/v1/audit/verify`).
+The audit trail answers *who did what, when, using which data and which version of the rules*, including the analyst's final call and whether it overrode the system: actor, timestamp, action, details, output hashes, list version, model name and method (`rules` vs `rules+claude`). It is immutable and its integrity can be checked by an examiner (`GET /api/v1/audit/verify`).
 
 ## 14. Integrating with a real bank (theory)
 
@@ -440,7 +470,7 @@ The audit trail answers *who did what, when, using which data and which version 
 | SQLite | PostgreSQL/Oracle in the bank's data centre, WORM archive for the audit log, 10-year retention |
 | Flask + API key | Behind the API gateway: mTLS/OAuth2, WAF, rate limiting, PII encryption at rest (field-level for ID numbers) |
 | Webhook upload | Mobile/web onboarding channel, or core banking (Temenos/Finacle) via the bank's ESB |
-| Review queue table | Case management (Actimize/Fenergo/ServiceNow) with maker-checker approval |
+| Review queue table + analyst decision log | Case management (Actimize/Fenergo/ServiceNow) with maker-checker approval. Keep the decision event in the bank's audit store |
 | Claude via public API | Must pass SAMA cyber and outsourcing requirements and data-residency review. Options include in-Kingdom hosting arrangements or masking PII before sending. Requires model-risk validation and periodic back-testing |
 | n8n community | n8n self-hosted (enterprise) with queue mode, or the bank's BPM/orchestration platform. The API contract stays the same |
 
@@ -451,6 +481,7 @@ The audit trail answers *who did what, when, using which data and which version 
 - **Claude path:** the request path was verified up to Anthropic authentication, and the AI-governance logic is unit-tested with mocks. Run with your own API key to see live extraction and AI reasoning. Set `CLAUDE_MODEL` to a current model ID from the [models page](https://docs.claude.com/en/docs/about-claude/models).
 - **FATF lists** are hard-coded as of June 2026 and need to be refreshed after each plenary.
 - **Arabic script names** aren't rendered in the PDF reports (they need an Arabic font and shaping). The extraction schema captures `full_name_arabic`.
+- **Analyst decisions:** `analyst_id` comes from the request body. In production it must come from the authenticated user (SSO), and overrides such as approving a sanctions match need a second approver (four-eyes), which this demo doesn't enforce.
 - **Scope:** onboarding only. Transaction monitoring, STR filing and periodic re-screening are out of scope.
 
 ---

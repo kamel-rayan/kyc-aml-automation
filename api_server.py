@@ -17,10 +17,13 @@ POST /api/v1/classify   {case_id}     risk classification
 POST /api/v1/report     {case_id}     JSON+PDF report, case -> COMPLETED
 POST /api/v1/escalate   {case_id, priority?, reason?}   add to manual review queue
 POST /api/v1/audit      {case_id?, action, details?}    write an audit event (n8n error branch)
+POST /api/v1/decision   {case_id, analyst_id, decision, reason, final_risk_level?, amends_decision_id?}
+                                      analyst's decision on an escalated case (audited, override-aware)
 POST /api/v1/process    multipart     one-shot: full pipeline in a single call
 POST /api/v1/screen/name {name, nationality?, date_of_birth?}  ad-hoc screening (no case)
 GET  /api/v1/cases                    recent cases
 GET  /api/v1/cases/<case_id>          full case bundle incl. audit trail
+GET  /api/v1/cases/<case_id>/decisions  analyst decisions on the case
 GET  /api/v1/reports/<case_id>.pdf    download PDF report
 GET  /api/v1/reviews                  open manual-review queue
 GET  /api/v1/audit/verify             verify the audit hash chain
@@ -41,6 +44,7 @@ from werkzeug.utils import secure_filename
 
 import config
 from aml_sanctions_checker import screen_customer
+from analyst_review import DecisionError, record_decision
 from compliance_report_generator import generate_report
 from database_handler import DatabaseHandler, sha256_file
 from kyc_document_parser import SUPPORTED_EXTENSIONS, ParserError, parse_document
@@ -228,6 +232,26 @@ def audit():
     return jsonify({"success": True, "entry_hash": h})
 
 
+@app.post("/api/v1/decision")
+@require_api_key
+def decision():
+    """Record an analyst's decision on an escalated case, then regenerate the
+    report so it shows the decision. In production analyst_id must come from
+    the authenticated user (SSO), not from the request body."""
+    case_id = _case_id_from_body()
+    body = request.get_json(silent=True) or {}
+    try:
+        result = record_decision(db, case_id, str(body.get("analyst_id") or ""),
+                                 str(body.get("decision") or ""), str(body.get("reason") or ""),
+                                 body.get("final_risk_level"), body.get("amends_decision_id"))
+    except DecisionError as exc:
+        raise APIError(exc.status, exc.code, exc.message, case_id)
+    rep = generate_report(db.get_case_bundle(case_id), audit_chain=db.verify_audit_chain())
+    db.save_report(case_id, rep["json_path"], rep["pdf_path"], rep["report_sha256"], regenerated=True)
+    return jsonify({"success": True, **result, "report_sha256": rep["report_sha256"],
+                    "pdf_url": f"/api/v1/reports/{case_id}.pdf" if rep["pdf_path"] else None})
+
+
 @app.post("/api/v1/process")
 @require_api_key
 def process():
@@ -262,6 +286,14 @@ def case(case_id: str):
         return jsonify(db.get_case_bundle(case_id))
     except KeyError:
         raise APIError(404, "CASE_NOT_FOUND", f"Unknown case_id {case_id}", case_id)
+
+
+@app.get("/api/v1/cases/<case_id>/decisions")
+@require_api_key
+def case_decisions(case_id: str):
+    if not db.case_exists(case_id):
+        raise APIError(404, "CASE_NOT_FOUND", f"Unknown case_id {case_id}", case_id)
+    return jsonify(db.get_analyst_decisions(case_id))
 
 
 @app.get("/api/v1/reports/<case_id>.pdf")

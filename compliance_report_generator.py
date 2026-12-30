@@ -12,6 +12,8 @@ contains:
 * customer summary (ID number masked — data minimisation)
 * sanctions screening result with every candidate and score adjustment
 * risk factors, reasoning and recommended actions
+* the analyst review: escalation, every analyst decision with its reason,
+  and whether it overrode the system (decision or risk level)
 * the full hash-chained AUDIT TRAIL and integrity hashes (document SHA-256,
   report SHA-256, audit-chain verification) so the report itself is
   tamper-evident.
@@ -28,7 +30,7 @@ import config
 from database_handler import canonical_json, sha256_text
 
 logger = config.get_logger("report_generator")
-GENERATOR_VERSION = "1.0.0"
+GENERATOR_VERSION = "1.1.0"
 
 DECISIONS = {
     "BLOCK": ("BLOCKED - ESCALATE TO MLRO", "#B42318"),
@@ -55,6 +57,22 @@ def mask(value: str | None, keep: int = 4) -> str | None:
     if not value:
         return value
     return "*" * max(0, len(value) - keep) + value[-keep:]
+
+
+def analyst_review_section(bundle: dict) -> dict:
+    """Escalation + analyst decisions for the report. The system's decision
+    above stays as computed; this section shows what the human decided."""
+    review = bundle.get("review")
+    decisions = bundle.get("analyst_decisions") or []
+    current = decisions[-1] if decisions and decisions[-1].get("is_final") else None
+    return {
+        "escalated": review is not None,
+        "review_id": review["id"] if review else None,
+        "priority": review["priority"] if review else None,
+        "review_status": review["status"] if review else None,
+        "final_decision": current,
+        "decisions": decisions,
+    }
 
 
 def build_report(bundle: dict, audit_chain: dict | None = None) -> dict:
@@ -94,6 +112,7 @@ def build_report(bundle: dict, audit_chain: dict | None = None) -> dict:
         },
         "sanctions_screening": scr,
         "risk_assessment": risk,
+        "analyst_review": analyst_review_section(bundle),
         "audit_trail": bundle.get("audit_trail", []),
         "integrity": {
             "document_filename": case.get("document_filename"),
@@ -193,9 +212,18 @@ def render_pdf(report: dict, path: str | Path) -> None:
         P(f"Case {report['case_id']}  |  Report {report['report_id']}  |  Generated {report['generated_at']} UTC", small),
         Spacer(1, 6),
     ]
+    review = report.get("analyst_review") or {}
+    final = review.get("final_decision")
+    analyst_line = ""
+    if final:
+        analyst_line = (f"<br/><font size=9>Analyst final decision: {final['decision']} by {final['analyst_id']}"
+                        f"{' (OVERRIDE)' if final['is_override'] else ''}</font>")
+    elif review.get("escalated"):
+        analyst_line = "<br/><font size=9>Analyst final decision: pending</font>"
     banner = Table([[Paragraph(f"<b>{label}</b><br/><font size=9>Risk level: {risk.get('risk_level', 'n/a')} "
                                f"(score {risk.get('risk_score', 'n/a')}/100)  |  Sanctions: {scr.get('status', 'n/a')}  "
-                               f"|  Due diligence: {risk.get('due_diligence', 'n/a')}</font>", banner_style)]],
+                               f"|  Due diligence: {risk.get('due_diligence', 'n/a')}</font>{analyst_line}",
+                               banner_style)]],
                    colWidths=[170 * mm])
     banner.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(color)),
                                 ("TOPPADDING", (0, 0), (-1, -1), 8), ("BOTTOMPADDING", (0, 0), (-1, -1), 8)]))
@@ -250,15 +278,32 @@ def render_pdf(report: dict, path: str | Path) -> None:
         story += [Paragraph("Recommended actions", ParagraphStyle("h3", parent=h2, fontSize=10)),
                   *[P(f"- {a}", body) for a in risk["recommended_actions"]]]
 
+    story += [Paragraph("5. Analyst review", h2)]
+    if not review.get("escalated"):
+        story += [P("Not escalated: no analyst review was required.", body)]
+    else:
+        story += [kv_table([
+            ("Review", f"#{review['review_id']} priority {review['priority']}, status {review['review_status']}"),
+            ("Final decision", (f"{final['decision']} by {final['analyst_id']} at {final['created_at']}"
+                                f"{' - OVERRIDE' if final['is_override'] else ''}") if final else "Pending"),
+        ])]
+        if review.get("decisions"):
+            story += [Spacer(1, 4), grid(
+                ["#", "Time (UTC)", "Analyst", "Decision", "Reason", "Override"],
+                [[f"{d['id']}{' (amends ' + str(d['amends_decision_id']) + ')' if d['amends_decision_id'] else ''}",
+                  d["created_at"], d["analyst_id"], d["decision"], d["reason"],
+                  "; ".join(o["detail"] for o in d["overrides"]) or "No"] for d in review["decisions"]],
+                [18, 34, 20, 22, 44, 32])]
+
     trail = report.get("audit_trail", [])
-    story += [Paragraph("5. Audit trail", h2), grid(
+    story += [Paragraph("6. Audit trail", h2), grid(
         ["#", "Timestamp (UTC)", "Actor", "Action", "Entry hash"],
         [[e["id"], e["timestamp"], e["actor"], e["action"], e["entry_hash"][:16] + "..."] for e in trail],
         [10, 38, 40, 42, 40])]
 
     integ = report["integrity"]
     chain = integ.get("audit_chain") or {}
-    story += [KeepTogether([Paragraph("6. Integrity", h2), kv_table([
+    story += [KeepTogether([Paragraph("7. Integrity", h2), kv_table([
         ("Document", integ.get("document_filename")),
         ("Document SHA-256", integ.get("document_sha256")),
         ("Report SHA-256", integ.get("report_sha256")),
